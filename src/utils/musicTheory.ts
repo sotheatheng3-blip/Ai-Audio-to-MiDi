@@ -159,64 +159,103 @@ export function getBeatPosition(
 }
 
 /**
- * Measure real song BPM from a decoded AudioBuffer using energy onset flux
- * and lag autocorrelation across 65..185 BPM.
+ * Measure real song BPM from a decoded AudioBuffer using 5ms RMS onset flux
+ * and fractional-lag autocorrelation across 60..190 BPM.
  */
 export function detectAudioBpm(buffer: AudioBuffer): number | null {
   try {
     const channel = buffer.getChannelData(0);
     const sampleRate = buffer.sampleRate;
-    const maxSamples = Math.min(channel.length, Math.floor(sampleRate * 60));
-    const frameSize = Math.max(256, Math.floor(sampleRate * 0.01)); // ~10ms frames
-    const numFrames = Math.floor(maxSamples / frameSize);
-    if (numFrames < 100) return null;
+    const frameSize = Math.max(128, Math.floor(sampleRate * 0.005)); // ~5ms frames (200 Hz)
+    const totalFrames = Math.floor(channel.length / frameSize);
+    if (totalFrames < 160) return null;
 
-    const energies = new Float32Array(numFrames);
-    for (let f = 0; f < numFrames; f++) {
+    // Scan up to 90s of audio starting after any silent lead-in
+    const rawEnergies = new Float32Array(totalFrames);
+    let peakEnergy = 0;
+    for (let f = 0; f < totalFrames; f++) {
       let sum = 0;
       const offset = f * frameSize;
       for (let i = 0; i < frameSize; i++) {
         const s = channel[offset + i];
         sum += s * s;
       }
-      energies[f] = Math.sqrt(sum / frameSize);
+      const rms = Math.sqrt(sum / frameSize);
+      rawEnergies[f] = rms;
+      if (rms > peakEnergy) peakEnergy = rms;
     }
 
-    // Half-wave rectified onset envelope
+    if (peakEnergy <= 1e-6) return null;
+
+    let startFrame = 0;
+    const silenceThreshold = peakEnergy * 0.04;
+    while (startFrame < totalFrames - 160 && rawEnergies[startFrame] < silenceThreshold) {
+      startFrame++;
+    }
+
+    const maxAnalysisFrames = Math.floor(90 / 0.005);
+    const numFrames = Math.min(totalFrames - startFrame, maxAnalysisFrames);
+    if (numFrames < 160) return null;
+
+    // Adaptive onset flux: energy rise above short local moving average
     const onsets = new Float32Array(numFrames);
+    const avgWindow = 6; // 30ms local baseline
     for (let f = 1; f < numFrames; f++) {
-      const diff = energies[f] - energies[f - 1];
+      let localSum = 0;
+      const wStart = Math.max(0, f - avgWindow);
+      for (let w = wStart; w < f; w++) {
+        localSum += rawEnergies[startFrame + w];
+      }
+      const localMean = localSum / Math.max(1, f - wStart);
+      const diff = rawEnergies[startFrame + f] - Math.max(rawEnergies[startFrame + f - 1], localMean);
       onsets[f] = diff > 0 ? diff : 0;
     }
 
     const frameRate = sampleRate / frameSize;
+    const sampleOnset = (pos: number): number => {
+      const i0 = Math.floor(pos);
+      if (i0 < 0 || i0 >= numFrames - 1) return 0;
+      const frac = pos - i0;
+      return onsets[i0] * (1 - frac) + onsets[i0 + 1] * frac;
+    };
+
+    const scoreLag = (exactLag: number): number => {
+      if (exactLag <= 2 || exactLag >= numFrames - 2) return 0;
+      const iLag = Math.floor(exactLag);
+      const frac = exactLag - iLag;
+      const count = numFrames - iLag - 1;
+      if (count <= 0) return 0;
+      let corr = 0;
+      for (let i = 0; i < count; i++) {
+        const delayed = onsets[i + iLag] * (1 - frac) + onsets[i + iLag + 1] * frac;
+        corr += onsets[i] * delayed;
+      }
+      return corr / count;
+    };
+
     let bestBpm = 120;
     let bestScore = -1;
 
-    for (let bpm = 65; bpm <= 185; bpm++) {
-      const lagFrames = Math.round((60 / bpm) * frameRate);
-      if (lagFrames <= 1 || lagFrames >= numFrames) continue;
+    for (let bpm = 60; bpm <= 190; bpm++) {
+      const exactLag = (60 / bpm) * frameRate;
+      if (exactLag <= 2 || exactLag >= numFrames - 2) continue;
 
-      let corr = 0;
-      const count = numFrames - lagFrames;
-      for (let i = 0; i < count; i++) {
-        corr += onsets[i] * onsets[i + lagFrames];
-      }
-      // Also reinforce double-beat (half-tempo lag) to suppress octave errors
-      const doubleLag = lagFrames * 2;
-      if (doubleLag < numFrames) {
-        let corr2 = 0;
-        const count2 = numFrames - doubleLag;
-        for (let i = 0; i < count2; i++) {
-          corr2 += onsets[i] * onsets[i + doubleLag];
-        }
-        corr = corr * 0.7 + corr2 * 0.3;
-      }
+      const c1 = scoreLag(exactLag);
+      const c2 = exactLag * 2 < numFrames - 2 ? scoreLag(exactLag * 2) : c1 * 0.5;
+      const cHalf = exactLag * 0.5 > 4 ? scoreLag(exactLag * 0.5) : 0;
 
-      // Gentle perceptual prior centered around 115 BPM
-      const prior = 1 - Math.abs(bpm - 115) * 0.0012;
-      const score = (corr / Math.max(1, count)) * prior;
-      if (score > bestScore) {
+      // Combine fundamental pulse + double-bar reinforcement + subtle subdivision check
+      let score = c1 * 0.62 + c2 * 0.28 + cHalf * 0.1;
+
+      // Gentle tie-breaker only for octave ambiguity toward typical musical tempos (80..150 BPM)
+      if (bpm < 78) score *= 0.96;
+      else if (bpm > 158) score *= 0.96;
+
+      // Micro-nudge at exact 0.0001 scale only to avoid arbitrary float noise
+      const tinyCenter = 1 - Math.abs(bpm - 120) * 0.00005;
+      score *= tinyCenter;
+
+      if (score > bestScore && sampleOnset(exactLag) >= 0) {
         bestScore = score;
         bestBpm = bpm;
       }
@@ -227,4 +266,5 @@ export function detectAudioBpm(buffer: AudioBuffer): number | null {
     return null;
   }
 }
+
 

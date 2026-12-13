@@ -1,6 +1,6 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Play, Pause, SkipBack, Repeat, Download, Maximize2 } from 'lucide-react';
-import type { MidiTrack, PlaybackSource, TranscriptionProject } from '../types/midi';
+import type { InstrumentFamily, MidiTrack, PlaybackSource, TranscriptionProject } from '../types/midi';
 import {
   DEMO_CLIP_PRESETS,
   buildDemoPreviewProject,
@@ -8,9 +8,11 @@ import {
 } from '../utils/demoAudioGenerator';
 import { StudioPlaybackEngine } from '../utils/audioSynth';
 import { detectAudioBpm, formatTimecode } from '../utils/musicTheory';
+import { detectChordProgression, getActiveChordAtTime } from '../utils/chordDetector';
 import { downloadMidiFile } from '../utils/midiExporter';
 import { PianoRoll } from './PianoRoll';
 import { SheetMusic } from './SheetMusic';
+import { ChordBoard } from './ChordBoard';
 import { TempoSyncControl } from './TempoSyncControl';
 
 interface ConverterPreviewProps {
@@ -27,7 +29,7 @@ export const ConverterPreview: React.FC<ConverterPreviewProps> = ({
     buildDemoPreviewProject(DEMO_CLIP_PRESETS[0].id)
   );
   const [previewBuffer, setPreviewBuffer] = useState<AudioBuffer | null>(null);
-  const [viewTab, setViewTab] = useState<'piano-roll' | 'sheet-music'>('piano-roll');
+  const [viewTab, setViewTab] = useState<'piano-roll' | 'sheet-music' | 'chords'>('piano-roll');
   const [playbackSource, setPlaybackSource] = useState<PlaybackSource>('midi');
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
@@ -79,11 +81,13 @@ export const ConverterPreview: React.FC<ConverterPreviewProps> = ({
         if (cancelled) return;
         const detected = detectAudioBpm(buf) || nextProject.tempoBpm;
         setPreviewBuffer(buf);
+        setTargetBpm(detected);
+        setTempoSyncToAudio(true);
         setPreviewProject((prev) => {
-          const updated = { ...prev, detectedAudioBpm: detected };
+          const updated = { ...prev, tempoBpm: detected, detectedAudioBpm: detected };
           engineRef.current?.setProject(updated);
           engineRef.current?.setAudioBuffer(buf);
-          engineRef.current?.setTempoConfig(updated.tempoBpm, true);
+          engineRef.current?.setTempoConfig(detected, true);
           return updated;
         });
       })
@@ -149,8 +153,9 @@ export const ConverterPreview: React.FC<ConverterPreviewProps> = ({
   const handleResetToSongBpm = useCallback(() => {
     const songBpm = previewProject.detectedAudioBpm || previewProject.tempoBpm || 120;
     setTargetBpm(songBpm);
-    engineRef.current?.setTempoConfig(songBpm, tempoSyncToAudio);
-  }, [previewProject, tempoSyncToAudio]);
+    setTempoSyncToAudio(true);
+    engineRef.current?.setTempoConfig(songBpm, true);
+  }, [previewProject]);
 
   const handleToggleSolo = useCallback((trackId: string) => {
     setPreviewProject((prev) => {
@@ -190,6 +195,15 @@ export const ConverterPreview: React.FC<ConverterPreviewProps> = ({
     );
   }, [previewProject, targetBpm, previewBuffer, onOpenFullStudio]);
 
+  const previewProgression = useMemo(
+    () => detectChordProgression(previewProject),
+    [previewProject]
+  );
+  const livePreviewChord = useMemo(
+    () => getActiveChordAtTime(previewProgression, currentTime).current,
+    [previewProgression, currentTime]
+  );
+
   const realSongBpm = previewProject.detectedAudioBpm || previewProject.tempoBpm || 120;
 
   return (
@@ -212,6 +226,14 @@ export const ConverterPreview: React.FC<ConverterPreviewProps> = ({
               </span>
               <span aria-hidden="true">·</span>
               <span className="font-sans">{previewProject.keySignature}</span>
+              {livePreviewChord && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-semibold text-indigo-600">
+                    Chord {livePreviewChord.symbol}
+                  </span>
+                </>
+              )}
               <span aria-hidden="true">·</span>
               <span className="font-sans">{previewProject.tracks.length} tracks incl. MIDI Drums</span>
             </div>
@@ -266,6 +288,17 @@ export const ConverterPreview: React.FC<ConverterPreviewProps> = ({
               }`}
             >
               Music Sheet
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewTab('chords')}
+              className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                viewTab === 'chords'
+                  ? 'bg-white text-slate-900 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Chords
             </button>
           </div>
 
@@ -391,8 +424,8 @@ export const ConverterPreview: React.FC<ConverterPreviewProps> = ({
         </div>
       </div>
 
-      {/* Piano Roll + MIDI Drums Pattern or Sheet Music Preview Viewport */}
-      <div className="h-[430px] w-full overflow-hidden">
+      {/* Piano Roll + MIDI Drums Pattern, Music Sheet, or Instrument Chords Preview Viewport */}
+      <div className="h-[460px] w-full overflow-hidden">
         {viewTab === 'piano-roll' ? (
           <PianoRoll
             project={previewProject}
@@ -407,13 +440,28 @@ export const ConverterPreview: React.FC<ConverterPreviewProps> = ({
             onToggleSolo={handleToggleSolo}
             onClearAllSolo={handleClearAllSolo}
           />
-        ) : (
+        ) : viewTab === 'sheet-music' ? (
           <SheetMusic
-            project={{ ...previewProject, tempoBpm: targetBpm }}
+            project={previewProject}
             currentTime={currentTime}
+            displayBpm={targetBpm}
             selectedTrackId={selectedTrackId}
             onSelectTrack={setSelectedTrackId}
             onSeek={handleSeek}
+          />
+        ) : (
+          <ChordBoard
+            project={previewProject}
+            currentTime={currentTime}
+            isPlaying={isPlaying}
+            compact
+            onSeek={handleSeek}
+            onAuditionChord={(pitches, mode, family) =>
+              engineRef.current?.auditionChord(pitches, mode, family)
+            }
+            onAuditionNote={(pitch, family: InstrumentFamily) =>
+              engineRef.current?.auditionNote(pitch, family)
+            }
           />
         )}
       </div>

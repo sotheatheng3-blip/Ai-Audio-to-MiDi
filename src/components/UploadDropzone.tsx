@@ -1,5 +1,5 @@
 import React, { useCallback, useRef, useState } from 'react';
-import { Upload, FileAudio, AlertCircle, Loader2, Music2, Sliders, FileText } from 'lucide-react';
+import { Upload, FileAudio, AlertCircle, Loader2, Music2, Sliders, FileText, Link2 } from 'lucide-react';
 import type { TranscriptionProject } from '../types/midi';
 import { DEMO_CLIP_PRESETS, synthesizeDemoWavFile } from '../utils/demoAudioGenerator';
 import { detectAudioBpm, formatDurationShort } from '../utils/musicTheory';
@@ -89,6 +89,8 @@ export const UploadDropzone: React.FC<UploadDropzoneProps> = ({
 }) => {
   const [isDragging, setIsDragging] = useState(false);
   const [probingFile, setProbingFile] = useState(false);
+  const [importingLink, setImportingLink] = useState(false);
+  const [audioUrlInput, setAudioUrlInput] = useState('');
   const [generatingDemoId, setGeneratingDemoId] = useState<string | null>(null);
   const dragDepth = useRef(0);
 
@@ -152,7 +154,7 @@ export const UploadDropzone: React.FC<UploadDropzoneProps> = ({
   };
 
   const handleLoadDemo = async (presetId: string) => {
-    if (isProcessing || probingFile || generatingDemoId) return;
+    if (isProcessing || probingFile || importingLink || generatingDemoId) return;
     setGeneratingDemoId(presetId);
     try {
       const wavFile = await synthesizeDemoWavFile(presetId);
@@ -161,6 +163,61 @@ export const UploadDropzone: React.FC<UploadDropzoneProps> = ({
       onValidationError('Failed to synthesize demo WAV audio.');
     } finally {
       setGeneratingDemoId(null);
+    }
+  };
+
+  const handleImportFromLink = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isProcessing || probingFile || importingLink || generatingDemoId) return;
+
+    const trimmed = audioUrlInput.trim();
+    if (!trimmed) {
+      onValidationError('Please paste an audio link (MP3, WAV, OGG, AIFF, M4A, or AAC).');
+      return;
+    }
+
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      onValidationError('Please enter a valid URL starting with https:// or http://.');
+      return;
+    }
+
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      onValidationError('Only https:// or http:// audio links are supported.');
+      return;
+    }
+
+    onValidationError('');
+    setImportingLink(true);
+    try {
+      const res = await fetch('/api/import-audio-url', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: trimmed }),
+      });
+
+      if (!res.ok) {
+        const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errBody.error || 'Could not import audio from this link.');
+      }
+
+      const blob = await res.blob();
+      const rawHeaderName = res.headers.get('X-Imported-Filename');
+      const fileName = rawHeaderName ? decodeURIComponent(rawHeaderName) : 'imported-audio.mp3';
+      const importedFile = new File([blob], fileName, {
+        type: blob.type || 'audio/mpeg',
+      });
+
+      setAudioUrlInput('');
+      setImportingLink(false);
+      await handleFile(importedFile);
+    } catch (err: unknown) {
+      setImportingLink(false);
+      onValidationError(
+        err instanceof Error ? err.message : 'Failed to import audio from link.'
+      );
     }
   };
 
@@ -192,7 +249,7 @@ export const UploadDropzone: React.FC<UploadDropzoneProps> = ({
 
       {/* Preview Piano Roll & Sound Playback directly over the MIDI Converter */}
       <ConverterPreview
-        disabled={isProcessing || probingFile}
+        disabled={isProcessing || probingFile || importingLink}
         onOpenFullStudio={onOpenPreviewStudio}
       />
 
@@ -225,10 +282,10 @@ export const UploadDropzone: React.FC<UploadDropzoneProps> = ({
             tabIndex={0}
             aria-label="Upload audio file"
             onClick={() => {
-              if (!isProcessing && !probingFile) fileInputRef.current?.click();
+              if (!isProcessing && !probingFile && !importingLink) fileInputRef.current?.click();
             }}
             onKeyDown={(e) => {
-              if ((e.key === 'Enter' || e.key === ' ') && !isProcessing && !probingFile) {
+              if ((e.key === 'Enter' || e.key === ' ') && !isProcessing && !probingFile && !importingLink) {
                 e.preventDefault();
                 fileInputRef.current?.click();
               }
@@ -240,21 +297,29 @@ export const UploadDropzone: React.FC<UploadDropzoneProps> = ({
             className={`min-h-[250px] rounded-xl border-2 border-dashed transition-colors p-8 flex flex-col items-center justify-center text-center cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 ${
               isDragging
                 ? 'border-indigo-600 bg-indigo-50/70'
-                : isProcessing || probingFile
+                : isProcessing || probingFile || importingLink
                   ? 'border-slate-300 bg-white cursor-wait'
                   : 'border-slate-300 bg-white hover:border-indigo-400 hover:bg-slate-50/60'
             }`}
           >
-            {isProcessing || probingFile ? (
+            {isProcessing || probingFile || importingLink ? (
               <div className="max-w-md w-full space-y-4">
                 <div className="w-12 h-12 mx-auto rounded-lg bg-indigo-50 text-indigo-600 flex items-center justify-center">
                   <Loader2 className="w-6 h-6 animate-spin" />
                 </div>
                 <div>
                   <h2 className="text-lg font-semibold text-slate-900">
-                    {probingFile ? 'Reading audio file...' : 'Transcribing instruments to MIDI'}
+                    {importingLink
+                      ? 'Importing audio from link...'
+                      : probingFile
+                        ? 'Reading audio file...'
+                        : 'Transcribing instruments to MIDI'}
                   </h2>
-                  <p className="text-sm text-slate-600 mt-1">{progressStage || 'Analyzing harmonies and timing...'}</p>
+                  <p className="text-sm text-slate-600 mt-1">
+                    {importingLink
+                      ? 'Fetching audio stream and validating format...'
+                      : progressStage || 'Analyzing harmonies and timing...'}
+                  </p>
                 </div>
                 {selectedFileMeta && (
                   <div className="pt-3 border-t border-slate-100 flex items-center justify-center gap-3 text-xs text-slate-500 font-mono tabular-nums">
@@ -294,6 +359,42 @@ export const UploadDropzone: React.FC<UploadDropzoneProps> = ({
             )}
           </div>
 
+          {/* Import Audio Directly from URL / Link */}
+          <form
+            onSubmit={(e) => void handleImportFromLink(e)}
+            className="mt-3 bg-white border border-slate-200 rounded-xl p-2.5 flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5"
+          >
+            <div className="flex items-center gap-2.5 flex-1 min-w-0 px-2">
+              <Link2 className="w-4 h-4 text-slate-400 shrink-0" />
+              <input
+                type="url"
+                value={audioUrlInput}
+                onChange={(e) => setAudioUrlInput(e.target.value)}
+                disabled={isProcessing || probingFile || importingLink}
+                aria-label="Audio file URL"
+                placeholder="Or paste an audio link (https://.../song.mp3, .wav, .m4a, Google Drive, or Dropbox)"
+                className="w-full text-sm text-slate-900 placeholder:text-slate-400 bg-transparent focus:outline-none disabled:opacity-60"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={isProcessing || probingFile || importingLink || !audioUrlInput.trim()}
+              className="inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-45 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {importingLink ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <span>Importing Link...</span>
+                </>
+              ) : (
+                <>
+                  <Link2 className="w-3.5 h-3.5" />
+                  <span>Import from Link</span>
+                </>
+              )}
+            </button>
+          </form>
+
           {errorMessage && (
             <div
               role="alert"
@@ -327,7 +428,7 @@ export const UploadDropzone: React.FC<UploadDropzoneProps> = ({
                   <button
                     key={preset.id}
                     type="button"
-                    disabled={isProcessing || probingFile || Boolean(generatingDemoId)}
+                    disabled={isProcessing || probingFile || importingLink || Boolean(generatingDemoId)}
                     onClick={() => void handleLoadDemo(preset.id)}
                     className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:border-indigo-300 hover:text-indigo-700 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                     title={preset.subtitle}

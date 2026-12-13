@@ -53,6 +53,6 @@ export interface TranscriptionProject {
   createdAt: string;
 }
 
-export type ViewMode = 'piano-roll' | 'sheet-music' | 'split';
+export type ViewMode = 'piano-roll' | 'sheet-music' | 'chords' | 'split';
 
 export type PlaybackSource = 'midi' | 'audio' | 'blend';

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import type {
+  InstrumentFamily,
   MidiTrack,
   PlaybackSource,
   TranscriptionProject,
@@ -13,6 +14,7 @@ import { TransportBar } from './components/TransportBar';
 import { TrackMixer } from './components/TrackMixer';
 import { PianoRoll } from './components/PianoRoll';
 import { SheetMusic } from './components/SheetMusic';
+import { ChordBoard } from './components/ChordBoard';
 import { LocalDrivePanel } from './components/LocalDrivePanel';
 import { GoogleWorkspacePanel } from './components/GoogleWorkspacePanel';
 import {
@@ -252,6 +254,9 @@ export default function App() {
         if (durationSeconds > 0) {
           formData.append('durationSeconds', String(durationSeconds));
         }
+        if (detectedAudioBpm && detectedAudioBpm >= 40 && detectedAudioBpm <= 240) {
+          formData.append('detectedAudioBpm', String(Math.round(detectedAudioBpm)));
+        }
 
         const res = await fetch('/api/transcribe', {
           method: 'POST',
@@ -268,9 +273,10 @@ export default function App() {
           throw new Error(data.error || 'Failed to transcribe audio file.');
         }
 
-        const songBpm = detectedAudioBpm || data.project.tempoBpm || 120;
+        const songBpm = detectedAudioBpm || data.project.detectedAudioBpm || data.project.tempoBpm || 120;
         const enrichedProject: TranscriptionProject = {
           ...data.project,
+          tempoBpm: songBpm,
           detectedAudioBpm: songBpm,
         };
 
@@ -286,13 +292,13 @@ export default function App() {
         setSelectedTrackId(null);
         setPlaybackSource('midi');
         setViewMode('piano-roll');
-        setTargetBpm(enrichedProject.tempoBpm);
+        setTargetBpm(songBpm);
         setTempoSyncToAudio(true);
 
         engineRef.current?.setAudioBuffer(decodedBuffer);
         engineRef.current?.setProject(enrichedProject);
         engineRef.current?.setPlaybackSource('midi');
-        engineRef.current?.setTempoConfig(enrichedProject.tempoBpm, true);
+        engineRef.current?.setTempoConfig(songBpm, true);
 
         // Persist dropped large audio file + transcription to Local Drive Storage
         saveProjectToLocalDrive(enrichedProject, file)
@@ -370,6 +376,17 @@ export default function App() {
         }
       }
 
+      const songBpm =
+        record.project.detectedAudioBpm ||
+        (decoded ? detectAudioBpm(decoded) : null) ||
+        record.project.tempoBpm ||
+        120;
+      const loadedProject: TranscriptionProject = {
+        ...record.project,
+        tempoBpm: songBpm,
+        detectedAudioBpm: songBpm,
+      };
+
       currentAudioBlobRef.current = blob;
       setLastSyncedSheetUrl(null);
       engineRef.current?.pause(0);
@@ -377,17 +394,17 @@ export default function App() {
       setCurrentTime(0);
       setErrorMessage(null);
       setAudioBuffer(decoded);
-      setProject(record.project);
+      setProject(loadedProject);
       setSelectedTrackId(null);
       setPlaybackSource('midi');
       setViewMode('piano-roll');
-      setTargetBpm(record.project.tempoBpm || 120);
+      setTargetBpm(songBpm);
       setTempoSyncToAudio(true);
 
       engineRef.current?.setAudioBuffer(decoded);
-      engineRef.current?.setProject(record.project);
+      engineRef.current?.setProject(loadedProject);
       engineRef.current?.setPlaybackSource('midi');
-      engineRef.current?.setTempoConfig(record.project.tempoBpm || 120, true);
+      engineRef.current?.setTempoConfig(songBpm, true);
     } finally {
       setLoadingRecordId(null);
     }
@@ -746,6 +763,20 @@ export default function App() {
     [project, selectedTrackId]
   );
 
+  const handleAuditionChord = useCallback(
+    (pitches: number[], mode: 'strum' | 'block' | 'arpeggio', family: InstrumentFamily) => {
+      engineRef.current?.auditionChord(pitches, mode, family);
+    },
+    []
+  );
+
+  const handleAuditionInstrumentNote = useCallback(
+    (pitch: number, family: InstrumentFamily) => {
+      engineRef.current?.auditionNote(pitch, family);
+    },
+    []
+  );
+
   const handleOpenPreviewStudio = useCallback(
     (previewProj: TranscriptionProject, previewBuf: AudioBuffer | null) => {
       currentAudioBlobRef.current = null;
@@ -790,8 +821,9 @@ export default function App() {
     if (!project) return;
     const songBpm = project.detectedAudioBpm || project.tempoBpm || 120;
     setTargetBpm(songBpm);
-    engineRef.current?.setTempoConfig(songBpm, tempoSyncToAudio);
-  }, [project, tempoSyncToAudio]);
+    setTempoSyncToAudio(true);
+    engineRef.current?.setTempoConfig(songBpm, true);
+  }, [project]);
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900">
@@ -941,11 +973,25 @@ export default function App() {
                   } min-w-0 min-h-0`}
                 >
                   <SheetMusic
-                    project={{ ...project, tempoBpm: targetBpm }}
+                    project={project}
                     currentTime={currentTime}
+                    displayBpm={targetBpm}
                     selectedTrackId={selectedTrackId}
                     onSelectTrack={setSelectedTrackId}
                     onSeek={handleSeek}
+                  />
+                </div>
+              )}
+
+              {viewMode === 'chords' && (
+                <div className="w-full h-full min-w-0 min-h-0">
+                  <ChordBoard
+                    project={project}
+                    currentTime={currentTime}
+                    isPlaying={isPlaying}
+                    onSeek={handleSeek}
+                    onAuditionChord={handleAuditionChord}
+                    onAuditionNote={handleAuditionInstrumentNote}
                   />
                 </div>
               )}

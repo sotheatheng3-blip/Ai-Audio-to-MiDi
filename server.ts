@@ -1,6 +1,9 @@
 import 'dotenv/config';
 import express from 'express';
+import dns from 'node:dns/promises';
 import fs from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import multer from 'multer';
@@ -109,6 +112,166 @@ function resolveMimeType(originalName: string, reportedMime: string): string | n
   return null;
 }
 
+function isDisallowedIpv4(ip: string): boolean {
+  const parts = ip.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return true;
+  }
+  const [a, b, c] = parts;
+  if (a === 0) return true; // 0.0.0.0/8
+  if (a === 10) return true; // 10.0.0.0/8
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local & metadata
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 private
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true; // 192.0.0.0/24, 192.0.2.0/24
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 private
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 benchmark
+  if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24 TEST-NET-2
+  if (a === 203 && b === 0 && c === 113) return true; // 203.0.113.0/24 TEST-NET-3
+  if (a >= 224) return true; // 224.0.0.0/4 multicast & reserved
+  return false;
+}
+
+function isDisallowedIp(ip: string): boolean {
+  const clean = ip.replace(/^\[|\]$/g, '').split('%')[0].toLowerCase();
+  const ver = net.isIP(clean);
+  if (ver === 4) {
+    return isDisallowedIpv4(clean);
+  }
+  if (ver === 6) {
+    if (clean === '::' || clean === '::1' || clean === '0:0:0:0:0:0:0:0' || clean === '0:0:0:0:0:0:0:1') {
+      return true;
+    }
+    if (clean.startsWith('::ffff:') || clean.startsWith('0:0:0:0:0:ffff:')) {
+      const suffix = clean.split('ffff:')[1] || '';
+      if (net.isIP(suffix) === 4) {
+        return isDisallowedIpv4(suffix);
+      }
+      const hexParts = suffix.split(':');
+      if (hexParts.length === 2 && hexParts.every((p) => /^[0-9a-f]{1,4}$/.test(p))) {
+        const hi = parseInt(hexParts[0], 16);
+        const lo = parseInt(hexParts[1], 16);
+        const mappedIpv4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+        return isDisallowedIpv4(mappedIpv4);
+      }
+      return true;
+    }
+    if (clean.startsWith('fc') || clean.startsWith('fd')) return true; // ULA fc00::/7
+    if (clean.startsWith('fe8') || clean.startsWith('fe9') || clean.startsWith('fea') || clean.startsWith('feb')) {
+      return true; // fe80::/10 link-local
+    }
+    if (clean.startsWith('ff')) return true; // ff00::/8 multicast
+    return false;
+  }
+  return true;
+}
+
+function normalizeShareAudioUrl(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    if (u.hostname === 'drive.google.com') {
+      const fileMatch = u.pathname.match(/^\/file\/d\/([a-zA-Z0-9_-]+)/);
+      if (fileMatch) {
+        return `https://drive.google.com/uc?export=download&id=${encodeURIComponent(fileMatch[1])}`;
+      }
+      if (u.pathname === '/open' && u.searchParams.get('id')) {
+        return `https://drive.google.com/uc?export=download&id=${encodeURIComponent(u.searchParams.get('id')!)}`;
+      }
+    }
+    if (u.hostname === 'www.dropbox.com' || u.hostname === 'dropbox.com') {
+      u.searchParams.set('dl', '1');
+      return u.toString();
+    }
+  } catch {
+    // Let strict validation handle malformed URLs
+  }
+  return rawUrl;
+}
+
+async function assertSafeRemoteAudioUrl(rawUrl: string): Promise<URL> {
+  if (!rawUrl || rawUrl.length > 2048) {
+    throw new Error('Please enter a valid audio URL (max 2048 characters).');
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error('Invalid URL format. Please include https:// or http://.');
+  }
+
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error('Only http:// and https:// audio links are supported.');
+  }
+
+  if (parsed.username || parsed.password) {
+    throw new Error('Audio links containing embedded credentials are not allowed.');
+  }
+
+  if (parsed.port && parsed.port !== '80' && parsed.port !== '443') {
+    throw new Error('Only standard web ports (80/443) are supported for audio links.');
+  }
+
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    !host ||
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal')
+  ) {
+    throw new Error('Local or internal network addresses cannot be imported.');
+  }
+
+  if (net.isIP(host)) {
+    if (isDisallowedIp(host)) {
+      throw new Error('Private or reserved IP addresses cannot be imported.');
+    }
+    return parsed;
+  }
+
+  let records: Array<{ address: string; family: number }>;
+  try {
+    records = await dns.lookup(host, { all: true });
+  } catch {
+    throw new Error(`Could not resolve host "${host}". Check the link and try again.`);
+  }
+
+  if (!records || records.length === 0) {
+    throw new Error(`Could not resolve host "${host}".`);
+  }
+
+  for (const rec of records) {
+    if (isDisallowedIp(rec.address)) {
+      throw new Error('Audio link resolves to a restricted network address.');
+    }
+  }
+
+  return parsed;
+}
+
+function extractFilenameFromUrlAndHeaders(finalUrl: URL, contentDisposition: string | null, mimeType: string): string {
+  if (contentDisposition) {
+    const match = contentDisposition.match(/filename\*?=(?:UTF-8'')?["']?([^"';]+)["']?/i);
+    if (match?.[1]) {
+      let decodedName = match[1];
+      try {
+        decodedName = decodeURIComponent(match[1]);
+      } catch {
+        // Keep raw header value if percent-encoding is malformed
+      }
+      const safe = decodedName.replace(/[^a-zA-Z0-9._-]/g, '_').trim();
+      if (safe) return safe;
+    }
+  }
+  const base = path.basename(finalUrl.pathname || '').replace(/[^a-zA-Z0-9._-]/g, '_').trim();
+  if (base && path.extname(base)) return base;
+  const extEntry = Object.entries(EXTENSION_MIME_MAP).find(([, m]) => m === mimeType);
+  const ext = extEntry ? extEntry[0] : '.mp3';
+  return `${base || 'imported-audio'}${ext}`;
+}
+
 const upload = multer({
   storage: multer.diskStorage({
     destination: (_req, _file, cb) => {
@@ -211,10 +374,18 @@ const transcriptionResponseSchema = {
   ],
 };
 
-function sanitizeTranscription(raw: Record<string, unknown>, fileName: string, fileSizeBytes: number, measuredDuration: number) {
+function sanitizeTranscription(
+  raw: Record<string, unknown>,
+  fileName: string,
+  fileSizeBytes: number,
+  measuredDuration: number,
+  clientDetectedBpm = 0
+) {
   const baseTitle = fileName.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ').trim() || 'Untitled Audio';
   const title = typeof raw.title === 'string' && raw.title.trim() ? raw.title.trim() : baseTitle;
-  const tempoBpm = Math.max(40, Math.min(220, Math.round(Number(raw.tempoBpm) || 120)));
+  const aiTempoBpm = Math.max(40, Math.min(240, Math.round(Number(raw.tempoBpm) || 120)));
+  const hasValidClientBpm = Number.isFinite(clientDetectedBpm) && clientDetectedBpm >= 40 && clientDetectedBpm <= 240;
+  const tempoBpm = hasValidClientBpm ? Math.round(clientDetectedBpm) : aiTempoBpm;
   const num = Number(raw.timeSignatureNumerator);
   const den = Number(raw.timeSignatureDenominator);
   const timeSignature = {
@@ -327,6 +498,7 @@ function sanitizeTranscription(raw: Record<string, unknown>, fileName: string, f
     fileSizeBytes,
     durationSeconds,
     tempoBpm,
+    detectedAudioBpm: tempoBpm,
     timeSignature,
     keySignature,
     summary,
@@ -337,9 +509,128 @@ function sanitizeTranscription(raw: Record<string, unknown>, fileName: string, f
 
 async function startServer() {
   const app = express();
+  const httpServer = http.createServer(app);
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
+  });
+
+  app.post('/api/import-audio-url', express.json({ limit: '16kb' }), async (req, res) => {
+    const rawInput = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+    if (!rawInput) {
+      return res.status(400).json({ error: 'Please paste an audio link to import.' });
+    }
+
+    try {
+      let currentUrl = await assertSafeRemoteAudioUrl(normalizeShareAudioUrl(rawInput));
+      let response: globalThis.Response | null = null;
+      const maxRedirects = 4;
+
+      for (let hop = 0; hop <= maxRedirects; hop++) {
+        const resp = await fetch(currentUrl.toString(), {
+          method: 'GET',
+          redirect: 'manual',
+          signal: AbortSignal.timeout(45_000),
+          headers: {
+            Accept: 'audio/*, application/ogg, application/octet-stream;q=0.8',
+            'User-Agent': 'AudioToMidiConverter/1.0',
+          },
+        });
+
+        if (resp.status >= 300 && resp.status < 400) {
+          const location = resp.headers.get('location');
+          if (!location) {
+            throw new Error('Audio link returned an invalid redirect.');
+          }
+          const nextRaw = new URL(location, currentUrl).toString();
+          currentUrl = await assertSafeRemoteAudioUrl(nextRaw);
+          continue;
+        }
+
+        response = resp;
+        break;
+      }
+
+      if (!response) {
+        return res.status(400).json({ error: 'Too many redirects while fetching the audio link.' });
+      }
+
+      if (!response.ok) {
+        return res.status(400).json({
+          error: `Could not download audio from link (HTTP ${response.status}). Make sure the link is public and points directly to an audio file.`,
+        });
+      }
+
+      const contentLength = Number(response.headers.get('content-length') || '0');
+      if (contentLength > MAX_FILE_SIZE_BYTES) {
+        return res.status(413).json({
+          error: `Remote audio exceeds the ${MAX_UPLOAD_MB} MB limit.`,
+        });
+      }
+
+      const rawMime = (response.headers.get('content-type') || '').toLowerCase().split(';')[0].trim();
+      const urlExt = path.extname(currentUrl.pathname || '').toLowerCase();
+      const disp = response.headers.get('content-disposition');
+      const dispFilename = disp?.match(/filename\*?=(?:UTF-8'')?["']?([^"';]+)["']?/i)?.[1] || '';
+      const dispExt = path.extname(dispFilename).toLowerCase();
+
+      let resolvedMime = resolveMimeType(dispFilename || currentUrl.pathname, rawMime);
+      if (!resolvedMime && rawMime === 'application/octet-stream') {
+        resolvedMime = EXTENSION_MIME_MAP[dispExt] || EXTENSION_MIME_MAP[urlExt] || null;
+      }
+
+      if (!resolvedMime) {
+        if (rawMime.startsWith('text/html')) {
+          return res.status(400).json({
+            error:
+              'This link points to a webpage rather than a direct audio file. Please paste a direct MP3, WAV, OGG, AIFF, M4A, or AAC link (or a publicly shared Google Drive/Dropbox file link).',
+          });
+        }
+        return res.status(400).json({
+          error: `Unsupported remote content type (${rawMime || 'unknown'}). Please link directly to an MP3, WAV, OGG, AIFF, M4A, or AAC file.`,
+        });
+      }
+
+      const reader = response.body?.getReader();
+      if (!reader) {
+        return res.status(400).json({ error: 'Empty response received from the audio link.' });
+      }
+
+      const chunks: Uint8Array[] = [];
+      let totalBytes = 0;
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          totalBytes += value.byteLength;
+          if (totalBytes > MAX_FILE_SIZE_BYTES) {
+            await reader.cancel().catch(() => {});
+            return res.status(413).json({
+              error: `Remote audio exceeds the ${MAX_UPLOAD_MB} MB size limit.`,
+            });
+          }
+          chunks.push(value);
+        }
+      }
+
+      if (totalBytes === 0) {
+        return res.status(400).json({ error: 'The audio link returned an empty file.' });
+      }
+
+      const fileBuffer = Buffer.concat(chunks, totalBytes);
+      const safeFileName = extractFilenameFromUrlAndHeaders(currentUrl, disp, resolvedMime);
+
+      res.setHeader('Content-Type', resolvedMime);
+      res.setHeader('Content-Length', String(fileBuffer.byteLength));
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('X-Imported-Filename', encodeURIComponent(safeFileName));
+      return res.send(fileBuffer);
+    } catch (err: unknown) {
+      const message =
+        err instanceof Error ? err.message : 'Failed to import audio from link.';
+      return res.status(400).json({ error: message });
+    }
   });
 
   app.post('/api/transcribe', (req, res) => {
@@ -380,6 +671,7 @@ async function startServer() {
         }
 
         const measuredDuration = Number(req.body?.durationSeconds) || 0;
+        const clientDetectedBpm = Number(req.body?.detectedAudioBpm) || 0;
         if (measuredDuration > MAX_DURATION_SECONDS + 0.5) {
           return res.status(400).json({
             error: `Audio duration (${Math.round(measuredDuration)}s) exceeds the 4 minute (240 seconds) maximum.`,
@@ -393,6 +685,11 @@ async function startServer() {
             ? `The exact audio duration is ${measuredDuration.toFixed(2)} seconds. Ensure all note start times and durations stay strictly within 0.00 to ${measuredDuration.toFixed(2)} seconds and cover the full musical performance from beginning to end.`
             : 'Cover the full musical performance from 0.00 seconds to the end of the recording.';
 
+        const tempoHint =
+          clientDetectedBpm >= 40 && clientDetectedBpm <= 240
+            ? `The measured tempo of the imported recording is ${Math.round(clientDetectedBpm)} BPM. Align tempoBpm and rhythmic note onset timing tightly to this imported audio pulse.`
+            : 'Detect the most accurate tempoBpm directly from the audio pulse.';
+
         const promptText = `You are a master music transcriber, audio stem separator, and MIDI arranger.
 Listen carefully to the uploaded audio recording and transcribe it into separate polyphonic MIDI tracks—one dedicated track for each distinct instrument you hear (for example: Acoustic Grand Piano, Electric Guitar, Electric Bass, Lead Vocal Melody, Strings Ensemble, Brass, Synth Lead, Drum Kit).
 
@@ -400,7 +697,7 @@ Rules for accurate transcription:
 1. Separate instruments cleanly: chords/melody on piano or guitar belong in their instrument track, basslines in the bass track, vocal or lead melody in its own track, and rhythmic percussion in a drums track (with instrumentFamily: "drums" and GM drum MIDI pitches: 36 kick, 38 snare, 42 closed hi-hat, 46 open hi-hat, 49 crash, 45/47/50 toms).
 2. Be musically faithful to the real rhythm, chords, bass movement, melody pitches, harmonies, and phrasing heard in the audio. Use realistic note onset times ("start" in seconds) and durations ("duration" in seconds).
 3. Include every section of the piece rather than stopping after the first few seconds, capturing chord voicings and rhythmic patterns accurately so that playing the MIDI tracks alongside the original audio sounds cohesive and in tune.
-4. Detect the most accurate tempoBpm, timeSignatureNumerator, timeSignatureDenominator, and keySignature.
+4. ${tempoHint} Also detect the most accurate timeSignatureNumerator, timeSignatureDenominator, and keySignature.
 5. ${durationHint}`;
 
         let mediaPart: ReturnType<typeof createPartFromUri> | { inlineData: { mimeType: string; data: string } };
@@ -512,7 +809,13 @@ Rules for accurate transcription:
         }
 
         const parsed = JSON.parse(rawText) as Record<string, unknown>;
-        const project = sanitizeTranscription(parsed, file.originalname, file.size, measuredDuration);
+        const project = sanitizeTranscription(
+          parsed,
+          file.originalname,
+          file.size,
+          measuredDuration,
+          clientDetectedBpm
+        );
 
         if (project.tracks.length === 0) {
           return res.status(422).json({
@@ -563,19 +866,25 @@ Rules for accurate transcription:
   } else {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        allowedHosts: true,
+        hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
+        ws: { server: httpServer },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   }
 
-  const server = app.listen(PORT, '0.0.0.0', () => {
-    console.log(`StemScore server running at http://localhost:${PORT}`);
+  httpServer.requestTimeout = UPLOAD_TIMEOUT_MS;
+  httpServer.timeout = UPLOAD_TIMEOUT_MS;
+  httpServer.keepAliveTimeout = 65_000;
+  httpServer.headersTimeout = 70_000;
+
+  httpServer.listen(PORT, '0.0.0.0', () => {
+    console.log(`Audio to MIDI Converter server running at http://localhost:${PORT}`);
   });
-  server.requestTimeout = UPLOAD_TIMEOUT_MS;
-  server.timeout = UPLOAD_TIMEOUT_MS;
-  server.keepAliveTimeout = 65_000;
-  server.headersTimeout = 70_000;
 }
 
 startServer().catch((err) => {

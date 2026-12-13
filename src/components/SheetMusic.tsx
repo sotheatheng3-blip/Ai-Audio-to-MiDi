@@ -12,6 +12,7 @@ import { downloadMusicXmlFile } from '../utils/musicXmlExporter';
 interface SheetMusicProps {
   project: TranscriptionProject;
   currentTime: number;
+  displayBpm?: number;
   selectedTrackId: string | null;
   onSelectTrack: (trackId: string | null) => void;
   onSeek: (seconds: number) => void;
@@ -93,16 +94,18 @@ function groupMeasureNotes(
 export const SheetMusic: React.FC<SheetMusicProps> = ({
   project,
   currentTime,
+  displayBpm,
   selectedTrackId,
   onSelectTrack,
   onSeek,
 }) => {
   const [scope, setScope] = useState<'all' | 'selected'>('all');
 
-  const bpm = project.tempoBpm || 120;
+  const gridBpm = project.detectedAudioBpm || project.tempoBpm || 120;
+  const activeBpm = displayBpm || gridBpm;
   const beatsPerMeasure = project.timeSignature?.numerator || 4;
   const beatUnit = project.timeSignature?.denominator || 4;
-  const secPerBeat = (60 / bpm) * (4 / beatUnit);
+  const secPerBeat = (60 / gridBpm) * (4 / beatUnit);
   const measureDurationSec = beatsPerMeasure * secPerBeat;
   const totalMeasures = Math.max(1, Math.ceil(project.durationSeconds / measureDurationSec));
   const totalSystems = Math.ceil(totalMeasures / MEASURES_PER_SYSTEM);
@@ -195,7 +198,10 @@ export const SheetMusic: React.FC<SheetMusicProps> = ({
             {singleSelectedTrack ? `${singleSelectedTrack.name} Part` : 'Full Multi-Instrument Score'}
           </p>
           <div className="flex items-center justify-center gap-4 pt-1 text-xs font-mono text-slate-600 tabular-nums">
-            <span>♩ = {project.tempoBpm} BPM</span>
+            <span>
+              ♩ = {Math.round(activeBpm)} BPM
+              {Math.abs(activeBpm - gridBpm) >= 0.5 ? ` (Song ${Math.round(gridBpm)})` : ''}
+            </span>
             <span aria-hidden="true">·</span>
             <span>
               {beatsPerMeasure}/{beatUnit}

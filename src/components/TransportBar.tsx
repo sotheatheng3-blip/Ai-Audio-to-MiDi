@@ -178,6 +178,17 @@ export const TransportBar: React.FC<TransportBarProps> = ({
           </button>
           <button
             type="button"
+            onClick={() => onChangeViewMode('chords')}
+            className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              viewMode === 'chords'
+                ? 'bg-white text-slate-900 shadow-sm'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Chords
+          </button>
+          <button
+            type="button"
             onClick={() => onChangeViewMode('split')}
             className={`hidden xl:inline-flex px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               viewMode === 'split'
@@ -192,7 +203,7 @@ export const TransportBar: React.FC<TransportBarProps> = ({
 
       {/* Right: Zoom & Full MIDI Download */}
       <div className="flex items-center gap-2.5">
-        {viewMode !== 'sheet-music' && (
+        {(viewMode === 'piano-roll' || viewMode === 'split') && (
           <div className="flex items-center border border-slate-200 rounded-lg bg-white">
             <button
               type="button"

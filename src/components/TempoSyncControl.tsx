@@ -85,7 +85,7 @@ export const TempoSyncControl: React.FC<TempoSyncControlProps> = ({
       <div className="flex items-center gap-1.5">
         {!compact && (
           <span className="text-xs text-slate-500 font-mono tabular-nums whitespace-nowrap">
-            Song: {Math.round(realSongBpm)} BPM
+            Imported: {Math.round(realSongBpm)} BPM
           </span>
         )}
 
@@ -96,8 +96,8 @@ export const TempoSyncControl: React.FC<TempoSyncControlProps> = ({
           onClick={onToggleTempoSync}
           title={
             tempoSyncToAudio
-              ? 'MIDI tempo is synced to original audio playback rate'
-              : 'MIDI tempo runs independently from original audio speed'
+              ? 'Playback tempo is synced to follow the imported music'
+              : 'MIDI tempo runs independently from the imported music speed'
           }
           className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 ${
             tempoSyncToAudio
@@ -110,16 +110,16 @@ export const TempoSyncControl: React.FC<TempoSyncControlProps> = ({
             {tempoSyncToAudio
               ? compact
                 ? `Synced (${Math.round(realSongBpm)})`
-                : `Audio Sync (${speedRatio.toFixed(2)}x)`
-              : 'Audio Sync Off'}
+                : `Music Sync (${speedRatio.toFixed(2)}x)`
+              : 'Music Sync Off'}
           </span>
         </button>
 
-        {!isAtSongBpm && (
+        {(!isAtSongBpm || (hasOriginalAudio && !tempoSyncToAudio)) && (
           <button
             type="button"
             onClick={onResetToSongBpm}
-            title={`Snap MIDI tempo back to original song BPM (${Math.round(realSongBpm)} BPM)`}
+            title={`Sync tempo back to imported music (${Math.round(realSongBpm)} BPM)`}
             className="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium text-indigo-700 bg-indigo-50 border border-indigo-200 hover:bg-indigo-100 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <RotateCcw className="w-3 h-3" />

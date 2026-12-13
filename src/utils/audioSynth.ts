@@ -84,9 +84,7 @@ export class StudioPlaybackEngine {
   }
 
   private getMidiSpeed(): number {
-    const refBpm = this.tempoSyncToAudio
-      ? this.project?.detectedAudioBpm || this.baseBpm
-      : this.baseBpm;
+    const refBpm = this.project?.detectedAudioBpm || this.baseBpm;
     return Math.max(0.25, Math.min(3, this.targetBpm / Math.max(40, refBpm)));
   }
 
@@ -184,6 +182,10 @@ export class StudioPlaybackEngine {
       src.buffer = this.audioBuffer;
       src.playbackRate.setValueAtTime(audioSpeed, startAudioTime);
       src.loop = this.loopEnabled;
+      if (this.loopEnabled && duration > 0) {
+        src.loopStart = 0;
+        src.loopEnd = Math.min(this.audioBuffer.duration, duration);
+      }
       src.connect(this.audioGain);
       if (startAt < this.audioBuffer.duration) {
         src.start(startAudioTime, startAt);
@@ -332,6 +334,27 @@ export class StudioPlaybackEngine {
     dest.gain.value = 0.75;
     dest.connect(ctx.destination);
     this.triggerVoice(family, pitch, ctx.currentTime, 0.45, 0.85, dest);
+  }
+
+  public auditionChord(
+    pitches: number[],
+    mode: 'strum' | 'block' | 'arpeggio' = 'block',
+    family: InstrumentFamily = 'piano'
+  ) {
+    if (pitches.length === 0) return;
+    const ctx = this.ensureContext();
+    const dest = ctx.createGain();
+    dest.gain.value = mode === 'block' ? 0.62 : 0.72;
+    dest.connect(ctx.destination);
+
+    const sorted = [...pitches].sort((a, b) => a - b);
+    const baseTime = ctx.currentTime + 0.015;
+    const stepSec = mode === 'arpeggio' ? 0.16 : mode === 'strum' ? 0.032 : 0;
+    const noteDur = mode === 'arpeggio' ? 0.42 : 0.95;
+
+    sorted.forEach((pitch, idx) => {
+      this.triggerVoice(family, pitch, baseTime + idx * stepSec, noteDur, 0.8, dest);
+    });
   }
 
   private triggerVoice(
