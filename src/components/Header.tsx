@@ -4,12 +4,18 @@ interface HeaderProps {
   hasProject: boolean;
   onNewUpload: () => void;
   onNavigateSection: (sectionId: string) => void;
+  hasWorkspaceToken?: boolean;
+  workspaceUserLabel?: string | null;
+  onWorkspaceAction?: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
   hasProject,
   onNewUpload,
   onNavigateSection,
+  hasWorkspaceToken = false,
+  workspaceUserLabel = null,
+  onWorkspaceAction,
 }) => {
   return (
     <header className="w-full bg-white border-b border-slate-200 sticky top-0 z-30 no-print">
@@ -53,7 +59,26 @@ export const Header: React.FC<HeaderProps> = ({
           </button>
         </nav>
 
-        <div className="flex items-center shrink-0">
+        <div className="flex items-center gap-2.5 shrink-0">
+          {onWorkspaceAction && (
+            <button
+              type="button"
+              onClick={onWorkspaceAction}
+              className={`hidden sm:inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                hasWorkspaceToken
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-800 hover:bg-emerald-100'
+                  : 'bg-white border-slate-200 text-slate-700 hover:border-slate-300'
+              }`}
+              title={
+                hasWorkspaceToken && workspaceUserLabel
+                  ? `Connected to Drive & Sheets (${workspaceUserLabel})`
+                  : 'Connect Google Drive & Google Sheets'
+              }
+            >
+              <span>{hasWorkspaceToken ? 'Drive & Sheets Connected' : 'Drive & Sheets'}</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={onNewUpload}

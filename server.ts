@@ -7,9 +7,19 @@ import multer from 'multer';
 import { GoogleGenAI, ThinkingLevel, Type, createPartFromUri } from '@google/genai';
 
 const PORT = Number(process.env.PORT) || 3000;
-const MAX_FILE_SIZE_BYTES = 40 * 1024 * 1024; // 40 MB
+const MAX_UPLOAD_MB = Math.max(10, Number(process.env.MAX_UPLOAD_MB) || 40);
+const MAX_FILE_SIZE_BYTES = MAX_UPLOAD_MB * 1024 * 1024;
 const MAX_DURATION_SECONDS = 240; // 4 minutes
+const UPLOAD_TIMEOUT_SECONDS = Math.max(60, Number(process.env.UPLOAD_TIMEOUT_SECONDS) || 350);
+const UPLOAD_TIMEOUT_MS = UPLOAD_TIMEOUT_SECONDS * 1000; // 350s default
 const INLINE_THRESHOLD_BYTES = 12 * 1024 * 1024; // Use Gemini File API above 12 MB
+const UPLOAD_STAGE_DIR = process.env.LOCAL_STORAGE_DIR?.trim()
+  ? path.resolve(process.env.LOCAL_STORAGE_DIR.trim())
+  : os.tmpdir();
+
+if (!fs.existsSync(UPLOAD_STAGE_DIR)) {
+  fs.mkdirSync(UPLOAD_STAGE_DIR, { recursive: true });
+}
 
 const TRACK_COLORS = [
   '#4F46E5', // Indigo
@@ -102,7 +112,7 @@ function resolveMimeType(originalName: string, reportedMime: string): string | n
 const upload = multer({
   storage: multer.diskStorage({
     destination: (_req, _file, cb) => {
-      cb(null, os.tmpdir());
+      cb(null, UPLOAD_STAGE_DIR);
     },
     filename: (_req, file, cb) => {
       const safeExt = path.extname(file.originalname).replace(/[^a-zA-Z0-9.]/g, '') || '.audio';
@@ -333,11 +343,20 @@ async function startServer() {
   });
 
   app.post('/api/transcribe', (req, res) => {
+    req.setTimeout(UPLOAD_TIMEOUT_MS);
+    res.setTimeout(UPLOAD_TIMEOUT_MS, () => {
+      if (!res.headersSent) {
+        res.status(504).json({
+          error: `Upload and transcription timed out after ${UPLOAD_TIMEOUT_SECONDS} seconds. Please tap Retry.`,
+        });
+      }
+    });
+
     upload.single('audio')(req, res, async (uploadErr) => {
       if (uploadErr) {
         if (uploadErr instanceof multer.MulterError && uploadErr.code === 'LIMIT_FILE_SIZE') {
           return res.status(413).json({
-            error: 'File exceeds the 40 MB upload limit. Please select a smaller audio file.',
+            error: `File exceeds the ${MAX_UPLOAD_MB} MB upload limit. Please select a smaller audio file.`,
           });
         }
         return res.status(400).json({ error: uploadErr.message || 'Audio upload failed.' });
@@ -403,7 +422,7 @@ Rules for accurate transcription:
 
           let fileState = uploaded.state;
           let attempts = 0;
-          while (fileState === 'PROCESSING' && attempts < 20 && uploaded.name) {
+          while (fileState === 'PROCESSING' && attempts < 60 && uploaded.name) {
             await new Promise((r) => setTimeout(r, 1500));
             const checked = await ai.files.get({ name: uploaded.name });
             fileState = checked.state;
@@ -418,21 +437,72 @@ Rules for accurate transcription:
           mediaPart = createPartFromUri(uploaded.uri, uploaded.mimeType || mimeType);
         }
 
-        const response = await ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: {
-            parts: [mediaPart, { text: promptText }],
-          },
-          config: {
-            systemInstruction:
-              'You are a precision polyphonic audio-to-MIDI transcription engine. Always output valid JSON matching the requested schema with rich, accurate multi-track musical note events.',
-            responseMimeType: 'application/json',
-            responseSchema: transcriptionResponseSchema,
-            thinkingConfig: {
-              thinkingLevel: ThinkingLevel.MEDIUM,
+        const isTransientError = (err: unknown): boolean => {
+          const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+          return (
+            msg.includes('503') ||
+            msg.includes('unavailable') ||
+            msg.includes('high demand') ||
+            msg.includes('overloaded') ||
+            msg.includes('500') ||
+            msg.includes('internal') ||
+            msg.includes('econnreset') ||
+            msg.includes('etimedout') ||
+            msg.includes('fetch failed') ||
+            msg.includes('socket hang up')
+          );
+        };
+
+        const callModel = async (modelName: string, thinkingLevel: ThinkingLevel | null) => {
+          return ai!.models.generateContent({
+            model: modelName,
+            contents: {
+              parts: [mediaPart, { text: promptText }],
             },
-          },
-        });
+            config: {
+              systemInstruction:
+                'You are a precision polyphonic audio-to-MIDI transcription engine. Always output valid JSON matching the requested schema with rich, accurate multi-track musical note events.',
+              responseMimeType: 'application/json',
+              responseSchema: transcriptionResponseSchema,
+              ...(thinkingLevel
+                ? { thinkingConfig: { thinkingLevel } }
+                : {}),
+            },
+          });
+        };
+
+        const attemptsConfig: Array<{
+          model: string;
+          thinkingLevel: ThinkingLevel | null;
+          delayMs: number;
+        }> = [
+          { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.MEDIUM, delayMs: 0 },
+          { model: 'gemini-3.1-flash-lite', thinkingLevel: null, delayMs: 400 },
+          { model: 'gemini-3.1-flash-lite', thinkingLevel: null, delayMs: 1200 },
+          { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, delayMs: 1500 },
+        ];
+
+        let response: Awaited<ReturnType<typeof callModel>> | null = null;
+        let lastErr: unknown = null;
+
+        for (const attempt of attemptsConfig) {
+          if (attempt.delayMs > 0) {
+            await new Promise((r) => setTimeout(r, attempt.delayMs));
+          }
+          try {
+            response = await callModel(attempt.model, attempt.thinkingLevel);
+            break;
+          } catch (err: unknown) {
+            lastErr = err;
+            if (!isTransientError(err)) {
+              throw err;
+            }
+          }
+        }
+
+        if (!response) {
+          throw lastErr || new Error('Transcription service temporarily unavailable.');
+        }
 
         const rawText = (response.text ?? '').trim();
         if (!rawText) {
@@ -453,18 +523,28 @@ Rules for accurate transcription:
         return res.json({ project });
       } catch (err: unknown) {
         console.error('Transcription error:', err);
-        const message = err instanceof Error ? err.message : 'Unexpected transcription failure.';
-        if (message.includes('API_KEY_INVALID') || message.includes('PERMISSION_DENIED')) {
+        const rawMessage = err instanceof Error ? err.message : 'Unexpected transcription failure.';
+
+        if (rawMessage.includes('API_KEY_INVALID') || rawMessage.includes('PERMISSION_DENIED')) {
           return res.status(403).json({
             error: 'Invalid or missing Gemini API key. Check Settings > Secrets.',
           });
         }
-        if (message.includes('RESOURCE_EXHAUSTED') || message.includes('429')) {
+        if (rawMessage.includes('RESOURCE_EXHAUSTED') || rawMessage.includes('429')) {
           return res.status(429).json({
-            error: 'Transcription rate limit reached. Please wait a moment and try again.',
+            error: 'Transcription rate limit reached. Please wait a few seconds and tap Retry.',
           });
         }
-        return res.status(500).json({ error: message });
+        if (
+          rawMessage.includes('503') ||
+          rawMessage.includes('UNAVAILABLE') ||
+          rawMessage.includes('high demand')
+        ) {
+          return res.status(503).json({
+            error: 'The AI transcription service is experiencing a temporary traffic spike. Please tap Retry in a few seconds.',
+          });
+        }
+        return res.status(500).json({ error: rawMessage });
       } finally {
         fs.promises.unlink(tempPath).catch(() => {});
         if (ai && uploadedRemoteFileName) {
@@ -489,9 +569,13 @@ Rules for accurate transcription:
     app.use(vite.middlewares);
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`StemScore server running at http://localhost:${PORT}`);
   });
+  server.requestTimeout = UPLOAD_TIMEOUT_MS;
+  server.timeout = UPLOAD_TIMEOUT_MS;
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 70_000;
 }
 
 startServer().catch((err) => {

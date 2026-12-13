@@ -1,5 +1,5 @@
 import React from 'react';
-import { Play, Pause, SkipBack, Repeat, Download, ZoomIn, ZoomOut } from 'lucide-react';
+import { Play, Pause, SkipBack, Repeat, Download, ZoomIn, ZoomOut, CloudUpload, ExternalLink, Loader2 } from 'lucide-react';
 import type { PlaybackSource, TranscriptionProject, ViewMode } from '../types/midi';
 import { formatTimecode } from '../utils/musicTheory';
 import { downloadMidiFile } from '../utils/midiExporter';
@@ -25,6 +25,10 @@ interface TransportBarProps {
   onChangeTargetBpm: (bpm: number) => void;
   onToggleTempoSync: () => void;
   onResetToSongBpm: () => void;
+  hasWorkspaceToken?: boolean;
+  isCloudSyncing?: boolean;
+  lastSyncedSheetUrl?: string | null;
+  onSaveToGoogleWorkspace?: () => void;
 }
 
 export const TransportBar: React.FC<TransportBarProps> = ({
@@ -47,6 +51,10 @@ export const TransportBar: React.FC<TransportBarProps> = ({
   onChangeTargetBpm,
   onToggleTempoSync,
   onResetToSongBpm,
+  hasWorkspaceToken = false,
+  isCloudSyncing = false,
+  lastSyncedSheetUrl = null,
+  onSaveToGoogleWorkspace,
 }) => {
   const realSongBpm = project.detectedAudioBpm || project.tempoBpm || 120;
 
@@ -206,6 +214,45 @@ export const TransportBar: React.FC<TransportBarProps> = ({
               <ZoomIn className="w-4 h-4" />
             </button>
           </div>
+        )}
+
+        {onSaveToGoogleWorkspace && (
+          <button
+            type="button"
+            disabled={isCloudSyncing}
+            onClick={onSaveToGoogleWorkspace}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+            title={
+              hasWorkspaceToken
+                ? 'Save .mid, .musicxml, and audio to Google Drive and log to Google Sheets'
+                : 'Sign in with Google to save to Drive & Sheets'
+            }
+          >
+            {isCloudSyncing ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <CloudUpload className="w-3.5 h-3.5" />
+            )}
+            <span>
+              {isCloudSyncing
+                ? 'Saving...'
+                : hasWorkspaceToken
+                  ? 'Save to Drive & Sheets'
+                  : 'Connect Drive & Sheets'}
+            </span>
+          </button>
+        )}
+
+        {lastSyncedSheetUrl && (
+          <a
+            href={lastSyncedSheetUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1 px-2.5 py-2 text-xs font-medium text-indigo-700 bg-indigo-50 border border-indigo-200 hover:bg-indigo-100 rounded-lg transition-colors whitespace-nowrap shrink-0"
+          >
+            <span>View Sheet</span>
+            <ExternalLink className="w-3 h-3" />
+          </a>
         )}
 
         <button

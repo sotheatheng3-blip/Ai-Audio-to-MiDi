@@ -22,7 +22,11 @@ interface UploadDropzoneProps {
     detectedAudioBpm?: number | null
   ) => void;
   onValidationError: (msg: string) => void;
+  canRetry?: boolean;
+  onRetry?: () => void;
   onOpenPreviewStudio: (project: TranscriptionProject, audioBuffer: AudioBuffer | null) => void;
+  localDrivePanel?: React.ReactNode;
+  googleWorkspacePanel?: React.ReactNode;
 }
 
 function formatBytes(bytes: number): string {
@@ -32,7 +36,7 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-async function probeAudioFile(file: File): Promise<{ buffer: AudioBuffer | null; duration: number }> {
+export async function probeAudioFile(file: File): Promise<{ buffer: AudioBuffer | null; duration: number }> {
   const arrayBuf = await file.arrayBuffer();
   try {
     const AudioCtx =
@@ -77,7 +81,11 @@ export const UploadDropzone: React.FC<UploadDropzoneProps> = ({
   errorMessage,
   onFileAccepted,
   onValidationError,
+  canRetry = false,
+  onRetry,
   onOpenPreviewStudio,
+  localDrivePanel,
+  googleWorkspacePanel,
 }) => {
   const [isDragging, setIsDragging] = useState(false);
   const [probingFile, setProbingFile] = useState(false);
@@ -289,10 +297,21 @@ export const UploadDropzone: React.FC<UploadDropzoneProps> = ({
           {errorMessage && (
             <div
               role="alert"
-              className="mt-3 p-3.5 rounded-lg bg-red-50 border border-red-200 flex items-start gap-2.5 text-sm text-red-800"
+              className="mt-3 p-3.5 rounded-lg bg-red-50 border border-red-200 flex flex-wrap items-center justify-between gap-3 text-sm text-red-800"
             >
-              <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
-              <span>{errorMessage}</span>
+              <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                <span className="break-words">{errorMessage}</span>
+              </div>
+              {canRetry && onRetry && !isProcessing && (
+                <button
+                  type="button"
+                  onClick={onRetry}
+                  className="px-3 py-1.5 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Retry Transcription
+                </button>
+              )}
             </div>
           )}
 
@@ -321,6 +340,10 @@ export const UploadDropzone: React.FC<UploadDropzoneProps> = ({
           </div>
         </div>
       </section>
+
+      {googleWorkspacePanel}
+
+      {localDrivePanel}
 
       {/* Capabilities & Workflow */}
       <section id="workflow" className="mt-16 pt-12 border-t border-slate-200">
